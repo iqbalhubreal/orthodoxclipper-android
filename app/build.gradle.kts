@@ -1,3 +1,5 @@
+import java.net.URL
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -29,6 +31,30 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+}
+
+val downloadAppIcon by tasks.registering {
+    doLast {
+        val icons = listOf(
+            "mipmap-xxxhdpi/ic_launcher.png" to "https://orthodoxclipper.pages.dev/icons/icon-512.png",
+            "mipmap-xxxhdpi/ic_launcher_round.png" to "https://orthodoxclipper.pages.dev/icons/icon-512.png",
+            "mipmap-xxhdpi/ic_launcher.png" to "https://orthodoxclipper.pages.dev/icons/icon-192.png",
+            "mipmap-xxhdpi/ic_launcher_round.png" to "https://orthodoxclipper.pages.dev/icons/icon-192.png"
+        )
+        for ((relPath, iconUrl) in icons) {
+            val outFile = file("src/main/res/$relPath")
+            outFile.parentFile.mkdirs()
+            if (!outFile.exists()) {
+                URL(iconUrl).openStream().use { input ->
+                    outFile.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(downloadAppIcon)
 }
 
 dependencies {
