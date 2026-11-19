@@ -31,6 +31,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
@@ -39,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var selectedVideoUri: Uri? = null
     private val clipExecutor = Executors.newSingleThreadExecutor()
+    private val pendingSaves = ConcurrentHashMap<String, File>()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -169,10 +171,12 @@ class MainActivity : AppCompatActivity() {
                 document.addEventListener('click', function(e) {
                     var a = e.target && e.target.closest ? e.target.closest('a[download]') : null;
                     if (!a || !a.href || !a.href.startsWith('blob:')) return;
+                    if (a.closest && a.closest('#clip-list') && window.__appHandlesClipDownload) return;
                     e.preventDefault();
                     e.stopPropagation();
                     var name = a.getAttribute('download') || 'clip.mp4';
                     fetch(a.href).then(function(r) { return r.blob(); }).then(function(blob) {
+                        if (window.download) { window.download(blob, name); return; }
                         var reader = new FileReader();
                         reader.onloadend = function() {
                             var base64 = String(reader.result || '').split(',')[1] || '';
@@ -189,6 +193,7 @@ class MainActivity : AppCompatActivity() {
     private fun fetchBlobAndSave(blobUrl: String, fileName: String, mimeType: String) {
         val js = """
             fetch(${JSONObject.quote(blobUrl)}).then(function(r) { return r.blob(); }).then(function(blob) {
+                if (window.download) { window.download(blob, ${JSONObject.quote(fileName)}); return; }
                 var reader = new FileReader();
                 reader.onloadend = function() {
                     var base64 = String(reader.result || '').split(',')[1] || '';
@@ -288,7 +293,62 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun writeFileToDownloads(srcFile: File, fileName: String, mimeType: String) {
+        val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Could not create download entry")
+            contentResolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(srcFile).use { input -> input.copyTo(out) }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            dir.mkdirs()
+            FileOutputStream(File(dir, safeName)).use { out ->
+                FileInputStream(srcFile).use { input -> input.copyTo(out) }
+            }
+        }
+        runOnUiThread {
+            Toast.makeText(this@MainActivity, "Saved $safeName to Downloads", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     inner class DownloadBridge {
+        @JavascriptInterface
+        fun startSave(id: String) {
+            val dir = File(cacheDir, "downloads").apply { mkdirs() }
+            val temp = File(dir, "tmp_${id.replace(Regex("[^a-zA-Z0-9_-]"), "_")}")
+            if (temp.exists()) temp.delete()
+            pendingSaves[id] = temp
+        }
+
+        @JavascriptInterface
+        fun appendSave(id: String, base64Chunk: String) {
+            val temp = pendingSaves[id] ?: return
+            val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+            FileOutputStream(temp, true).use { it.write(bytes) }
+        }
+
+        @JavascriptInterface
+        fun finishSave(id: String, fileName: String, mimeType: String) {
+            val temp = pendingSaves.remove(id) ?: return
+            try {
+                writeFileToDownloads(temp, fileName, mimeType)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                temp.delete()
+            }
+        }
+
         @JavascriptInterface
         fun saveBase64(base64Data: String, fileName: String, mimeType: String) {
             try {
