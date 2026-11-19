@@ -39,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var selectedVideoUri: Uri? = null
+    private var pendingVideoPick = true
     private val clipExecutor = Executors.newSingleThreadExecutor()
     private val saveExecutor = Executors.newSingleThreadExecutor()
     private val pendingSaves = ConcurrentHashMap<String, File>()
@@ -47,7 +48,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
-        if (!uris.isNullOrEmpty()) {
+        if (pendingVideoPick && !uris.isNullOrEmpty()) {
             selectedVideoUri = uris[0]
             try {
                 contentResolver.takePersistableUriPermission(
@@ -130,10 +131,16 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     filePathCallback?.onReceiveValue(null)
                     filePathCallback = callback
+                    val accepts = params?.acceptTypes?.filter { it.isNotBlank() }.orEmpty()
+                    val isImagePick = accepts.any { it.startsWith("image/") }
+                    pendingVideoPick = !isImagePick
                     val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "video/*"
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                        type = if (isImagePick) "image/*" else "video/*"
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        if (!isImagePick) {
+                            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                        }
                     }
                     return try {
                         fileChooserLauncher.launch(intent)
