@@ -40,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var selectedVideoUri: Uri? = null
     private val clipExecutor = Executors.newSingleThreadExecutor()
+    private val saveExecutor = Executors.newSingleThreadExecutor()
     private val pendingSaves = ConcurrentHashMap<String, File>()
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -322,59 +323,67 @@ class MainActivity : AppCompatActivity() {
     inner class DownloadBridge {
         @JavascriptInterface
         fun startSave(id: String) {
-            val dir = File(cacheDir, "downloads").apply { mkdirs() }
-            val temp = File(dir, "tmp_${id.replace(Regex("[^a-zA-Z0-9_-]"), "_")}")
-            if (temp.exists()) temp.delete()
-            pendingSaves[id] = temp
+            saveExecutor.execute {
+                val dir = File(cacheDir, "downloads").apply { mkdirs() }
+                val temp = File(dir, "tmp_${id.replace(Regex("[^a-zA-Z0-9_-]"), "_")}")
+                if (temp.exists()) temp.delete()
+                pendingSaves[id] = temp
+            }
         }
 
         @JavascriptInterface
         fun appendSave(id: String, base64Chunk: String) {
-            val temp = pendingSaves[id] ?: return
-            val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
-            FileOutputStream(temp, true).use { it.write(bytes) }
+            saveExecutor.execute {
+                val temp = pendingSaves[id] ?: return@execute
+                val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+                FileOutputStream(temp, true).use { it.write(bytes) }
+            }
         }
 
         @JavascriptInterface
         fun finishSave(id: String, fileName: String, mimeType: String) {
-            val temp = pendingSaves.remove(id) ?: return
-            try {
-                writeFileToDownloads(temp, fileName, mimeType)
-            } catch (e: Exception) {
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+            saveExecutor.execute {
+                val temp = pendingSaves.remove(id) ?: return@execute
+                try {
+                    writeFileToDownloads(temp, fileName, mimeType)
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                } finally {
+                    temp.delete()
                 }
-            } finally {
-                temp.delete()
             }
         }
 
         @JavascriptInterface
         fun saveBase64(base64Data: String, fileName: String, mimeType: String) {
-            try {
-                val bytes = Base64.decode(base64Data, Base64.DEFAULT)
-                val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val values = ContentValues().apply {
-                        put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                        put(MediaStore.Downloads.MIME_TYPE, mimeType)
-                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            saveExecutor.execute {
+                try {
+                    val bytes = Base64.decode(base64Data, Base64.DEFAULT)
+                    val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                            put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                        }
+                        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                            ?: throw IllegalStateException("Could not create download entry")
+                        contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    } else {
+                        @Suppress("DEPRECATION")
+                        val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                        dir.mkdirs()
+                        FileOutputStream(File(dir, safeName)).use { it.write(bytes) }
                     }
-                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                        ?: throw IllegalStateException("Could not create download entry")
-                    contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                } else {
-                    @Suppress("DEPRECATION")
-                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    dir.mkdirs()
-                    FileOutputStream(File(dir, safeName)).use { it.write(bytes) }
-                }
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity, "Saved $safeName to Downloads", Toast.LENGTH_SHORT).show()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    Toast.makeText(this@MainActivity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Saved $safeName to Downloads", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "Save failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
