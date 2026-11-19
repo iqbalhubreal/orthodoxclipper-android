@@ -4,6 +4,10 @@ import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Color
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -14,6 +18,7 @@ import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -21,18 +26,27 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var selectedVideoUri: Uri? = null
+    private val clipExecutor = Executors.newSingleThreadExecutor()
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        if (!uris.isNullOrEmpty()) {
+            selectedVideoUri = uris[0]
+        }
         filePathCallback?.onReceiveValue(uris)
         filePathCallback = null
     }
@@ -52,8 +66,33 @@ class MainActivity : AppCompatActivity() {
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
             addJavascriptInterface(DownloadBridge(), "AndroidDownloader")
+            addJavascriptInterface(ClipperBridge(), "AndroidClipper")
 
             webViewClient = object : WebViewClient() {
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): WebResourceResponse? {
+                    val url = request?.url ?: return null
+                    val path = url.path ?: return null
+                    if (url.host == "orthodoxclipper.pages.dev" && path.startsWith("/__native_clip__/")) {
+                        val name = Uri.decode(path.removePrefix("/__native_clip__/"))
+                            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                        val file = File(File(cacheDir, "clips"), name)
+                        if (file.exists()) {
+                            return WebResourceResponse(
+                                "video/mp4",
+                                null,
+                                200,
+                                "OK",
+                                mapOf("Cache-Control" to "no-store"),
+                                FileInputStream(file)
+                            )
+                        }
+                    }
+                    return null
+                }
+
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -141,16 +180,104 @@ class MainActivity : AppCompatActivity() {
 
     private fun fetchBlobAndSave(blobUrl: String, fileName: String, mimeType: String) {
         val js = """
-            fetch(${org.json.JSONObject.quote(blobUrl)}).then(function(r) { return r.blob(); }).then(function(blob) {
+            fetch(${JSONObject.quote(blobUrl)}).then(function(r) { return r.blob(); }).then(function(blob) {
                 var reader = new FileReader();
                 reader.onloadend = function() {
                     var base64 = String(reader.result || '').split(',')[1] || '';
-                    window.AndroidDownloader.saveBase64(base64, ${org.json.JSONObject.quote(fileName)}, ${org.json.JSONObject.quote(mimeType)});
+                    window.AndroidDownloader.saveBase64(base64, ${JSONObject.quote(fileName)}, ${JSONObject.quote(mimeType)});
                 };
                 reader.readAsDataURL(blob);
             });
         """.trimIndent()
         webView.evaluateJavascript(js, null)
+    }
+
+    inner class ClipperBridge {
+        @JavascriptInterface
+        fun cutFast(id: String, startSec: Double, endSec: Double, outputName: String) {
+            val uri = selectedVideoUri
+            if (uri == null) {
+                notifyCutResult(id, false, "No video selected")
+                return
+            }
+            clipExecutor.execute {
+                val safeName = outputName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                val outDir = File(cacheDir, "clips").apply { mkdirs() }
+                val outFile = File(outDir, safeName)
+                if (outFile.exists()) outFile.delete()
+                try {
+                    nativeRemuxTrim(uri, startSec, endSec, outFile)
+                    notifyCutResult(id, true, safeName)
+                } catch (e: Exception) {
+                    if (outFile.exists()) outFile.delete()
+                    notifyCutResult(id, false, e.message ?: "Native cut failed")
+                }
+            }
+        }
+    }
+
+    private fun notifyCutResult(id: String, ok: Boolean, value: String) {
+        val js = "window.__nativeCutDone && window.__nativeCutDone(${JSONObject.quote(id)}, $ok, ${JSONObject.quote(value)});"
+        runOnUiThread { webView.evaluateJavascript(js, null) }
+    }
+
+    private fun nativeRemuxTrim(uri: Uri, startSec: Double, endSec: Double, outFile: File) {
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            extractor.setDataSource(this, uri, null)
+            muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val trackMap = HashMap<Int, Int>()
+            var maxBufSize = 1024 * 1024
+            for (i in 0 until extractor.trackCount) {
+                val format = extractor.getTrackFormat(i)
+                val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
+                if (mime.startsWith("video/") && format.containsKey(MediaFormat.KEY_ROTATION)) {
+                    muxer.setOrientationHint(format.getInteger(MediaFormat.KEY_ROTATION))
+                }
+                if (format.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                    maxBufSize = maxOf(maxBufSize, format.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
+                }
+                trackMap[i] = muxer.addTrack(format)
+                extractor.selectTrack(i)
+            }
+            if (trackMap.isEmpty()) throw IllegalStateException("No supported video/audio tracks")
+
+            muxer.start()
+            val startUs = (startSec * 1_000_000.0).toLong().coerceAtLeast(0L)
+            val endUs = if (endSec > startSec) (endSec * 1_000_000.0).toLong() else Long.MAX_VALUE
+            extractor.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+
+            val buffer = ByteBuffer.allocate(maxBufSize)
+            val info = MediaCodec.BufferInfo()
+            var firstPtsUs = -1L
+
+            while (true) {
+                val sampleSize = extractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                val srcTrack = extractor.sampleTrackIndex
+                val ptsUs = extractor.sampleTime
+                if (ptsUs > endUs + 2_000_000L) break
+                val dstTrack = trackMap[srcTrack]
+                if (dstTrack != null && ptsUs <= endUs) {
+                    if (firstPtsUs < 0L) firstPtsUs = ptsUs
+                    info.offset = 0
+                    info.size = sampleSize
+                    info.presentationTimeUs = (ptsUs - firstPtsUs).coerceAtLeast(0L)
+                    @Suppress("DEPRECATION")
+                    info.flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                        MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else 0
+                    muxer.writeSampleData(dstTrack, buffer, info)
+                }
+                extractor.advance()
+            }
+            muxer.stop()
+        } finally {
+            try { muxer?.release() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
+        }
     }
 
     inner class DownloadBridge {
