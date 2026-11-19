@@ -132,14 +132,26 @@ class MainActivity : AppCompatActivity() {
                     filePathCallback?.onReceiveValue(null)
                     filePathCallback = callback
                     val accepts = params?.acceptTypes?.filter { it.isNotBlank() }.orEmpty()
-                    val isImagePick = accepts.any { it.startsWith("image/") }
+                    val isImagePick = accepts.any {
+                        it.contains("image/", ignoreCase = true) ||
+                            it.contains(".png", ignoreCase = true) ||
+                            it.contains(".jpg", ignoreCase = true) ||
+                            it.contains(".jpeg", ignoreCase = true) ||
+                            it.contains(".webp", ignoreCase = true)
+                    }
                     pendingVideoPick = !isImagePick
-                    val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = if (isImagePick) "image/*" else "video/*"
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        if (!isImagePick) {
-                            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    val intent = if (isImagePick) {
+                        Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "image/*"
+                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/png", "image/jpeg", "image/webp", "image/*"))
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                    } else {
+                        Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "video/*"
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                         }
                     }
                     return try {
