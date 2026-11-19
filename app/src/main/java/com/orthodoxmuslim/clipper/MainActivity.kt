@@ -46,6 +46,12 @@ class MainActivity : AppCompatActivity() {
         val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
         if (!uris.isNullOrEmpty()) {
             selectedVideoUri = uris[0]
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uris[0],
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: Exception) {}
         }
         filePathCallback?.onReceiveValue(uris)
         filePathCallback = null
@@ -62,6 +68,7 @@ class MainActivity : AppCompatActivity() {
                 domStorageEnabled = true
                 databaseEnabled = true
                 allowFileAccess = true
+                allowContentAccess = true
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             }
@@ -120,9 +127,11 @@ class MainActivity : AppCompatActivity() {
                 ): Boolean {
                     filePathCallback?.onReceiveValue(null)
                     filePathCallback = callback
-                    val intent = params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                    val intent = (params?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = "video/*"
+                    }).apply {
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
                     return try {
                         fileChooserLauncher.launch(intent)
