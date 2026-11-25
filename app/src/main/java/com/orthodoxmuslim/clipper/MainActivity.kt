@@ -43,6 +43,8 @@ class MainActivity : AppCompatActivity() {
     private val clipExecutor = Executors.newSingleThreadExecutor()
     private val saveExecutor = Executors.newSingleThreadExecutor()
     private val pendingSaves = ConcurrentHashMap<String, File>()
+    private val compressInputs = ConcurrentHashMap<String, File>()
+    private val videoCompressor by lazy { VideoCompressor(this) }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -247,6 +249,73 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun startCompressInput(id: String) {
+            saveExecutor.execute {
+                val dir = File(cacheDir, "compress_in").apply { mkdirs() }
+                val safeId = id.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                val temp = File(dir, "$safeId.mp4")
+                if (temp.exists()) temp.delete()
+                compressInputs[id] = temp
+            }
+        }
+
+        @JavascriptInterface
+        fun appendCompressInput(id: String, base64Chunk: String) {
+            saveExecutor.execute {
+                val temp = compressInputs[id] ?: return@execute
+                val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+                FileOutputStream(temp, true).use { it.write(bytes) }
+            }
+        }
+
+        @JavascriptInterface
+        fun compressVideo(id: String, targetHeight: Int, videoBitrate: Int, useHevc: Boolean) {
+            saveExecutor.execute {
+                val inFile = compressInputs.remove(id)
+                if (inFile == null || !inFile.exists()) {
+                    notifyCompressDone(id, false, "Missing input file")
+                    return@execute
+                }
+                val safeId = id.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                val outName = "cmp_${safeId}.mp4"
+                val outDir = File(cacheDir, "clips").apply { mkdirs() }
+                val outFile = File(outDir, outName)
+                if (outFile.exists()) outFile.delete()
+                runOnUiThread {
+                    videoCompressor.compress(
+                        input = Uri.fromFile(inFile),
+                        output = outFile,
+                        options = VideoCompressor.Options(
+                            targetHeight = targetHeight,
+                            videoBitrate = videoBitrate,
+                            useHevc = useHevc
+                        ),
+                        onProgress = { pct -> notifyCompressProgress(id, pct) },
+                        onDone = {
+                            inFile.delete()
+                            notifyCompressDone(id, true, outName)
+                        },
+                        onError = { err ->
+                            inFile.delete()
+                            if (outFile.exists()) outFile.delete()
+                            notifyCompressDone(id, false, err.message ?: "Compression failed")
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    private fun notifyCompressProgress(id: String, pct: Int) {
+        val js = "window.__nativeCompressProgress && window.__nativeCompressProgress(${JSONObject.quote(id)}, $pct);"
+        runOnUiThread { webView.evaluateJavascript(js, null) }
+    }
+
+    private fun notifyCompressDone(id: String, ok: Boolean, value: String) {
+        val js = "window.__nativeCompressDone && window.__nativeCompressDone(${JSONObject.quote(id)}, $ok, ${JSONObject.quote(value)});"
+        runOnUiThread { webView.evaluateJavascript(js, null) }
     }
 
     private fun notifyCutResult(id: String, ok: Boolean, value: String) {
