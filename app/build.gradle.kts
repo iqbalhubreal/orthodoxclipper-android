@@ -7,7 +7,7 @@ plugins {
 
 android {
     namespace = "com.orthodoxmuslim.clipper"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.orthodoxmuslim.clipper"
